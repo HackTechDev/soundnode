@@ -8,6 +8,14 @@ local MODNAME = minetest.get_current_modname()
 local handles_by_pos = {}          -- [pos_string] = sound_handle
 local last_node_pos_by_player = {} -- [playername] = pos
 
+-- --- Atténuation dynamique ---
+local UPDATE_INTERVAL = 0.2      -- secondes entre 2 mises à jour
+local PROX_RADIUS     = 48       -- rayon utile (nodes) pour l'atténuation
+local CURVE_POWER     = 1.6      -- >1 = pente plus marquée près du node
+local MIN_GAIN        = 0.02     -- ne pas atteindre 0 (sinon le handle est détruit)
+
+local function key_to_pos(key) return minetest.string_to_pos(key) end
+
 local function pos_to_key(pos) return minetest.pos_to_string(pos) end
 
 -- Normalise un nom de son :
@@ -78,14 +86,10 @@ local function play_at(pos, soundname, gain, loop)
         handles_by_pos[key] = nil
     end
 
-    -- Gain dans le "spec" (recommandé), portée un peu plus large pour tester
-    
-    minetest.log(tostring(soundname))
-
-    local spec = { name = soundname, gain = gain or 1.0 }
+    local spec = { name = soundname, gain = gain or 1.0, fade = 1.0 } -- petit fade-in
     local params = {
         pos = pos,
-        max_hear_distance = 128, -- au lieu de 64 pour tester
+        max_hear_distance = math.max(PROX_RADIUS * 2, 64),
         loop = (loop ~= false)
     }
 
@@ -145,10 +149,11 @@ minetest.register_node(MODNAME .. ":speaker", {
     end,
 
     on_construct = function(pos)
-        local meta = minetest.get_meta(pos)
-        meta:set_string("soundname", MODNAME .. "_demo")
-        meta:set_float("gain", 1.0)
-        meta:set_string("infotext", "SoundNode (clic droit: Play/Stop)")
+    local meta = minetest.get_meta(pos)
+    meta:set_string("soundname", MODNAME .. "_demo")
+    meta:set_float("gain", 1.0)
+    meta:set_int("radius", PROX_RADIUS) -- <--- nouveau
+    meta:set_string("infotext", "SoundNode (clic droit: Play/Stop)")
     end,
 
     on_destruct = function(pos)
@@ -238,4 +243,45 @@ minetest.register_chatcommand("soundnode_stop", {
         return stopped, stopped and "⏹️ Stop." or "Rien n'était en train de jouer."
     end
 })
+
+do
+    local t = 0
+    minetest.register_globalstep(function(dt)
+        t = t + dt
+        if t < UPDATE_INTERVAL then return end
+        t = 0
+
+        for key, handle in pairs(handles_by_pos) do
+            local pos = key_to_pos(key)
+            if pos and handle then
+                -- Cherche le joueur le plus proche
+                local nearest = 1e9
+                for _, player in ipairs(minetest.get_connected_players()) do
+                    local d = vector.distance(pos, player:get_pos())
+                    if d < nearest then nearest = d end
+                end
+
+                -- Paramètres stockés sur le node
+                local meta = minetest.get_meta(pos)
+                local base_gain = meta:get_float("gain")
+                if base_gain == 0 then base_gain = 1.0 end
+                local R = meta:get_int("radius")
+                if R <= 0 then R = PROX_RADIUS end
+
+                -- Courbe proximité -> gain
+                local factor
+                if nearest == 1e9 then
+                    factor = MIN_GAIN
+                else
+                    local tnorm = math.min(nearest / R, 1.0)   -- 0 près, 1 à R ou plus
+                    factor = (1.0 - tnorm) ^ CURVE_POWER
+                    if factor < MIN_GAIN then factor = MIN_GAIN end
+                end
+
+                -- Fondu en douceur vers le gain cible
+                minetest.sound_fade(handle, 2.5, base_gain * factor)
+            end
+        end
+    end)
+end
 
